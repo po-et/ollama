@@ -1,0 +1,89 @@
+name: Tool result error evidence baseline
+on:
+  push:
+    branches: ['verify/tool-result-baseline']
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    if: github.repository == 'po-et/ollama'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Inspect exact parent with no verification wrapper
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:anthropic/anthropic.go HEAD:anthropic/anthropic_test.go
+          git diff --exit-code
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Converter and controls
+        run: |
+          go test -v -count=1 -run '^TestFromMessagesRequest_(ToolResultErrors|WithToolResult.*)$' ./anthropic
+      - name: Real Anthropic middleware to Gemma 4 prompt
+        if: always()
+        run: |
+          cat > middleware/tool_result_probe_test.go <<'PROBE'
+          package middleware
+          
+          import (
+              "fmt"
+              "net/http"
+              "net/http/httptest"
+              "strings"
+              "testing"
+          
+              "github.com/gin-gonic/gin"
+              "github.com/ollama/ollama/api"
+              "github.com/ollama/ollama/model/renderers"
+          )
+          
+          func TestToolResultPrompt(t *testing.T) {
+              gin.SetMode(gin.TestMode)
+              call := func(fields string) (api.Message, string) {
+                  t.Helper()
+                  var captured *api.ChatRequest
+                  r := gin.New()
+                  r.Use(AnthropicMessagesMiddleware(), captureAnthropicRequest(&captured))
+                  r.POST("/v1/messages", func(c *gin.Context) { c.Status(http.StatusOK) })
+                  body := fmt.Sprintf(`{
+                    "model":"gemma4","max_tokens":256,
+                    "tools":[{"name":"inventory","description":"Get item count","input_schema":{"type":"object","properties":{}}}],
+                    "messages":[
+                      {"role":"user","content":"How many items are available?"},
+                      {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"inventory","input":{}}]},
+                      {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1"%s}]}
+                    ]
+                  }`, fields)
+                  req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+                  req.Header.Set("Content-Type", "application/json")
+                  resp := httptest.NewRecorder()
+                  r.ServeHTTP(resp,req)
+                  if resp.Code!=200 || captured==nil || len(captured.Messages)!=3 { t.Fatalf("http=%d body=%q captured=%+v",resp.Code,resp.Body.String(),captured) }
+                  msg:=captured.Messages[2]
+                  if msg.Role!="tool" || msg.ToolCallID!="call_1" { t.Fatalf("lost pairing %+v",msg) }
+                  p,err:=new(renderers.Gemma4Renderer).Render(captured.Messages,captured.Tools,nil)
+                  if err!=nil { t.Fatal(err) }
+                  t.Logf("POST /v1/messages %d tool=%s text=%q images=%d prompt=%q",resp.Code,msg.ToolCallID,msg.Content,len(msg.Images),p)
+                  return msg,p
+              }
+              ok,good:=call(`,"content":"0","is_error":false`)
+              def,plain:=call(`,"content":"0"`)
+              if ok.Content!="0" || def.Content!="0" || good!=plain || !strings.Contains(good,"tool_response") { t.Fatal("success control failed") }
+              t.Log("CONTROL: omitted and false give same successful result and prompt")
+              failed,bad:=call(`,"content":"0","is_error":true`)
+              if good==bad || failed.Content==ok.Content { t.Error("is_error=true indistinguishable from success in downstream message or prompt") }
+              empty,p:=call(`,"is_error":true`)
+              if empty.Content=="" || !strings.Contains(p,"tool_result_error") { t.Error("empty failure lost") }
+              image,ip:=call(`,"is_error":true,"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}]`)
+              if len(image.Images)!=1 || len(image.Images[0])==0 { t.Fatal("missing tool image") }
+              if !strings.Contains(ip,"tool_result_error") { t.Error("image-only failure lost") }
+          }
+          PROBE
+          go test -v -count=1 -run '^TestToolResultPrompt$' ./middleware
