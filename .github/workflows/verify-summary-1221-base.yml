@@ -1,0 +1,113 @@
+name: Verify Responses summary summary-1221-base
+on:
+  push:
+    branches: ['verify/summary-1221-base']
+permissions:
+  contents: read
+jobs:
+  stream:
+    if: github.repository == 'po-et/ollama'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select exact parent
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:openai/responses.go HEAD:openai/responses_test.go
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check converter
+        run: go test -count=1 -v -run '^TestResponsesStreamConverter_(Reasoning|MultichunkItems)$' ./openai
+      - uses: actions/setup-node@v6
+        if: always()
+        with:
+          node-version: 24
+      - name: Replay from HTTP Responses middleware through pinned client functions
+        if: always()
+        run: |
+          cat > middleware/summary_probe_test.go <<'PROBE'
+          package middleware
+          import (
+           "encoding/json"
+           "net/http"
+           "net/http/httptest"
+           "os"
+           "strings"
+           "testing"
+           "github.com/gin-gonic/gin"
+           "github.com/ollama/ollama/api"
+          )
+          func TestSummarySSEProbe(t *testing.T) {
+           gin.SetMode(gin.TestMode)
+           cases:=map[string][]api.ChatResponse{
+            "plain":{{Message:api.Message{Content:"42"},Done:true}},
+            "stream":{{Message:api.Message{Thinking:"first "}}, {Message:api.Message{Thinking:"second"}}, {Message:api.Message{Content:"42"},Done:true}},
+            "sequence":{{Message:api.Message{Content:"preface"}},{Message:api.Message{Thinking:"one"}},{Message:api.Message{ToolCalls:[]api.ToolCall{{ID:"call_1",Function:api.ToolCallFunction{Name:"search"}}}}},{Message:api.Message{Thinking:"two"},Done:true}},
+           }
+           for name,chunks:=range cases {
+            r:=gin.New()
+            r.Use(ResponsesMiddleware())
+            r.POST("/v1/responses",func(c *gin.Context) {
+             var in api.ChatRequest
+             if err:=json.NewDecoder(c.Request.Body).Decode(&in);err!=nil||in.Stream==nil||!*in.Stream {t.Fatal("request conversion failed",err)}
+             for _,chunk:=range chunks {
+              chunk.Model="gpt-oss:20b";chunk.Message.Role="assistant"
+              b,err:=json.Marshal(chunk);if err!=nil {t.Fatal(err)}
+              if _,err=c.Writer.Write(b);err!=nil{t.Fatal(err)}
+             }
+            })
+            req:=httptest.NewRequest(http.MethodPost,"/v1/responses",strings.NewReader(`{"model":"gpt-oss:20b","stream":true,"input":"hello"}`))
+            req.Header.Set("Content-Type","application/json")
+            w:=httptest.NewRecorder();r.ServeHTTP(w,req)
+            if w.Code!=200||!strings.HasPrefix(w.Header().Get("Content-Type"),"text/event-stream") {t.Fatalf("%d %s",w.Code,w.Body.String())}
+            t.Log("POST /v1/responses",name,w.Code,w.Header().Get("Content-Type"))
+            if err:=os.WriteFile(os.Getenv("RUNNER_TEMP")+"/"+name+".sse",w.Body.Bytes(),0600);err!=nil{t.Fatal(err)}
+           }
+          }
+          PROBE
+          go test -v -count=1 -run '^TestSummarySSEProbe$' ./middleware
+          curl -fsSL --retry 2 'https://raw.githubusercontent.com/can1357/oh-my-pi/v17.3.4/packages/ai/src/providers/openai-shared.ts' -o "$RUNNER_TEMP/openai-shared.ts"
+          test "$(git hash-object "$RUNNER_TEMP/openai-shared.ts")" = "9d4f87861510c29600fcdf8b19fa5716ead2bd6b"
+          node --input-type=module <<'CLIENT'
+          import {readFileSync} from 'node:fs';
+          import {stripTypeScriptTypes} from 'node:module';
+          import {strict as assert} from 'node:assert';
+          const dir=process.env.RUNNER_TEMP;
+          const lines=readFileSync(dir+'/openai-shared.ts','utf8').split('\n');
+          const onlyFunctions=[...lines.slice(2243,2250),...lines.slice(2323,2353)].join('\n');
+          const omp=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(onlyFunctions)).toString('base64'));
+          function events(name) {
+           const data=readFileSync(dir+'/'+name+'.sse','utf8').trim().split('\n\n').map(s=>{
+            const [name,payload]=s.split('\n');const obj=JSON.parse(payload.slice(6));assert.equal('event: '+obj.type,name);return obj
+           });
+           data.forEach((e,i)=>assert.equal(e.sequence_number,i));
+           assert.equal(data.at(-1).type,'response.completed');
+           return data
+          }
+          const plain=events('plain');assert(!plain.some(e=>e.type.includes('reasoning')));assert.equal(plain.at(-1).response.output[0].content[0].text,'42');
+          const stream=events('stream');const end=stream.at(-1).response.output;
+          assert.equal(end[0].summary[0].text,'first second');assert.equal(end[1].content[0].text,'42');
+          console.log("CONTROL_OK plain + final response + gapless sequence numbers");
+          const block={thinking:''},deltas=[];
+          let item;
+          for(const e of stream) {
+           if(e.type==='response.output_item.added' && e.item.type==='reasoning')item=e.item;
+           if(e.type==='response.reasoning_summary_part.added')omp.appendReasoningSummaryPart(item,e.part);
+           if(e.type==='response.reasoning_summary_text.delta')omp.appendReasoningSummaryTextDelta(item,block,e.delta,deltas,{},0);
+           if(e.type==='response.reasoning_summary_part.done')omp.appendReasoningSummaryPartDone(item,block,deltas,{},0);
+          }
+          console.log('WIRE_EVENTS',stream.map(e=>e.type).join(' '));
+          console.log('OMP_17_3_4_STREAM',JSON.stringify(deltas.map(e=>e.delta)),'FINAL_SUMMARY',end[0].summary[0].text);
+          assert.equal(block.thinking.trim(),'first second');
+          assert.deepEqual(deltas.map(e=>e.delta),['first ','second','\n\n']);
+          const seq=events('sequence');
+          const parts=seq.filter(e=>e.type.startsWith('response.reasoning_summary_part.'));
+          assert.deepEqual(parts.map(e=>[e.output_index,e.summary_index,e.part.type,e.part.text]),[[1,0,'summary_text',''],[1,0,'summary_text','one'],[3,0,'summary_text',''],[3,0,'summary_text','two']]);
+          for(const e of parts)assert.equal(e.item_id,seq.at(-1).response.output[e.output_index].id);
+          console.log('SEQUENCE_OK text -> reasoning -> tool -> reasoning -> completion');
+          CLIENT
