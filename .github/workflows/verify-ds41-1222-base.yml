@@ -1,0 +1,80 @@
+name: Check DeepSeek V4.1 argument IDs
+on:
+  push:
+    branches: ['verify/ds41-1222-base']
+permissions:
+  contents: read
+jobs:
+  parser:
+    if: github.repository == 'po-et/ollama'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Select exact candidate
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:model/parsers/deepseek41.go HEAD:model/parsers/deepseek41_test.go
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Verify native ChatResponse JSON against integer IDs
+        run: |
+          cat > "$RUNNER_TEMP/check.go" <<'GO'
+          package main
+          import (
+           "encoding/json"
+           "fmt"
+           "os"
+           "github.com/ollama/ollama/api"
+           "github.com/ollama/ollama/model/parsers"
+          )
+          func main(){
+           for _,id:=range []string{"17","9007199254740992","9007199254740993","18446744073709551615"}{
+            p:=parsers.ParserForName("deepseek-v41")
+            p.Init(nil,nil,&api.ThinkValue{Value:false})
+            start:=`<｜DSML｜ calls><｜DSML｜ invoke name="lookup"><｜DSML｜ parameter name="id" string="false">`+id
+            input:=start+`</｜DSML｜ parameter><｜DSML｜ parameter name="filter" string="false">{"ids":[`+id+`],"frac":0.25,"exp":1e20,"ok":true,"none":null}</｜DSML｜ parameter><｜DSML｜ parameter name="label" string="true">`+id+`</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`
+            for _,split:=range []int{0,len(start)-1}{
+              p.Init(nil,nil,&api.ThinkValue{Value:false})
+              if split>0 {if _,_,calls,err:=p.Add(input[:split],false);err!=nil||len(calls)!=0{panic("partial call")}}
+              _,_,calls,err:=p.Add(input[split:],true);if err!=nil||len(calls)!=1{panic("unexpected call")}
+              args:=calls[0].Function.Arguments
+              filt,_:=args.Get("filter")
+              fields:=filt.(map[string]any)
+              if fields["frac"]!=float64(0.25)||fields["exp"]!=float64(1e20)||fields["ok"]!=true||fields["none"]!=nil{panic("changed control types")}
+              data,err:=json.Marshal(api.ChatResponse{Message:api.Message{Role:"assistant",ToolCalls:calls},Done:true});if err!=nil{panic(err)}
+              var decoded api.ChatResponse
+              if err:=json.Unmarshal(data,&decoded);err!=nil{panic(err)}
+              second,err:=json.Marshal(decoded.Message.ToolCalls[0].Function.Arguments);if err!=nil{panic(err)}
+              fmt.Fprintf(os.Stdout,"%s %d %s\n",id,split,data)
+              if id=="9007199254740993"&&split==0{fmt.Fprintf(os.Stderr,"REDECODE %s\n",second)}
+            }
+           }
+          }
+          GO
+          go run "$RUNNER_TEMP/check.go" > "$RUNNER_TEMP/ids.txt"
+          python3 - "$RUNNER_TEMP/ids.txt" <<'PY'
+          import sys,json
+          rows=[row.split(" ",2) for row in open(sys.argv[1])]
+          assert len(rows)==8
+          fail=[]
+          for raw,split,data in rows:
+           target=int(raw)
+           tools=json.loads(data)["message"]["tool_calls"]
+           assert len(tools)==1 and tools[0]["function"]["name"]=="lookup"
+           a=tools[0]["function"]["arguments"]
+           assert a["label"]==raw and type(a["id"]) is int
+           assert a["filter"]["ok"]==True and a["filter"]["none"] is None
+           ok=a["id"]==target and a["filter"]["ids"]==[target]
+           print("WIRE",raw,"split",split,"id",a["id"],"nested",a["filter"]["ids"],"match",ok)
+           if target in (17,2**53): assert ok
+           if not ok: fail.append((raw,split))
+          assert not fail,fail
+          PY
+      - name: Check parser regressions
+        if: always()
+        run: go test -count=1 -v -run '^(TestDeepSeekV41|TestInkling2ToolIntegerPrecision)' ./model/parsers
