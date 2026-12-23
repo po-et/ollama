@@ -1,0 +1,32 @@
+name: Check Responses compaction diagnostics
+on:
+  push:
+    branches: ['verify/compaction-1223-baseline']
+permissions:
+  contents: read
+jobs:
+  compaction:
+    if: github.repository == 'po-et/ollama'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+          clean: false
+      - name: Select the exact parent and record sources
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD^ HEAD:openai/responses_compact.go HEAD:server/responses_compact_test.go
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          test -z "$(gofmt -l openai/responses_compact.go server/responses_compact_test.go)"
+      - name: Exercise registered HTTP compaction with success, repair and rejection controls
+        run: |
+          go test -count=1 -v -run '^TestResponsesCompaction(TriggerReturnsCodexStream|RepairsMalformedSummaryOnce|FailsAfterOneRepair|LogsRejectedSummaries)$' ./server
