@@ -1,0 +1,95 @@
+name: Check Responses compaction diagnostics
+on:
+  push:
+    branches: ['verify/compaction-1223-fixed']
+permissions:
+  contents: read
+jobs:
+  compaction:
+    if: github.repository == 'po-et/ollama'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+          clean: false
+      - name: Select the exact parent and record sources
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD^ HEAD:openai/responses_compact.go HEAD:server/responses_compact_test.go
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          test -z "$(gofmt -l openai/responses_compact.go server/responses_compact_test.go)"
+      - name: Exercise registered HTTP compaction with success, repair and rejection controls
+        run: |
+          go test -count=1 -v -run '^TestResponsesCompaction(TriggerReturnsCodexStream|RepairsMalformedSummaryOnce|FailsAfterOneRepair|LogsRejectedSummaries)$' ./server
+      - name: Check debug-only diagnostics, valid output and data minimization
+        run: |
+          cat > "$RUNNER_TEMP/diagnostics.go" <<'GO'
+          package main
+          
+          import (
+              "bytes"
+              "encoding/json"
+              "fmt"
+              "log/slog"
+              "strings"
+              "github.com/ollama/ollama/openai"
+          )
+          
+          func reply(args any, n int) []byte {
+              out := make([]map[string]any,n)
+              for i := range out {
+                  out[i] = map[string]any{"type":"function_call","name":"create_summary","arguments":args}
+              }
+              b,err:=json.Marshal(map[string]any{"output":out})
+              if err!=nil { panic(err) }
+              return b
+          }
+          
+          func main(){
+            plan,err:=openai.PrepareStandaloneCompaction([]byte(`{"model":"fixture","input":"private-conversation"}`))
+            if err!=nil {panic(err)}
+            valid:=`{"summary":"private-summary","retain_item_ids":["item_000001"]}`
+            for _,c:=range []struct{ b []byte; reason string; count int }{
+              {[]byte(`{"private-data"`),"invalid_response",-1},
+              {reply(valid,0),"summary_call_count",0},
+              {reply(valid,2),"summary_call_count",2},
+              {reply(map[string]string{"arg":"private-content"},1),"arguments_not_string",-1},
+              {reply(`{"summary":"private-text"`,1),"invalid_arguments",-1},
+              {reply(`{"summary":"  "}`,1),"empty_summary",-1},
+              {reply(`{"summary":"private-text","retain_item_ids":["private-ref"]}`,1),"unknown_item",-1},
+              {reply(`{"summary":"private-text","retain_item_ids":["item_000001","item_000001"]}`,1),"duplicate_item",-1},
+              {reply(valid,1),"",-1},
+            } {
+              var debugErr string
+              for _,level := range []slog.Level{slog.LevelDebug, slog.LevelInfo} {
+                var buf bytes.Buffer
+                slog.SetDefault(slog.New(slog.NewJSONHandler(&buf,&slog.HandlerOptions{Level:level})))
+                _,err:=plan.Complete(c.b)
+                if (err!=nil)!=(c.reason!="") {panic(fmt.Sprint(c.reason," status mismatch"))}
+                if level==slog.LevelDebug {debugErr=fmt.Sprint(err)} else if debugErr!=fmt.Sprint(err) {panic("level changed error")}
+                if strings.Contains(buf.String(),"private-")||strings.Contains(buf.String(),"item_000001"){panic("model data leaked")}
+                if level==slog.LevelInfo || c.reason=="" {
+                   if buf.Len()!=0 {panic("unexpected noise")}; continue
+                }
+                var m map[string]any
+                if json.Unmarshal(buf.Bytes(),&m)!=nil || m["reason"]!=c.reason || m["level"]!="DEBUG" || (c.count>=0 && m["count"]!=float64(c.count)) {panic("wrong log for "+c.reason)}
+              }
+              fmt.Printf("PROBE reason=%q count=%d DEBUG matches, no content or retained ID, INFO silent, same result\n",c.reason,c.count)
+            }
+          }
+          GO
+          go run "$RUNNER_TEMP/diagnostics.go"
+      - name: Run OpenAI compatibility suite and remaining compaction tests
+        run: |
+          go test -count=1 ./openai
+          go test -count=1 -run '(Compact|Compaction)' -skip '^TestResponsesCompaction(TriggerReturnsCodexStream|RepairsMalformedSummaryOnce|FailsAfterOneRepair|LogsRejectedSummaries)$' ./server
+          go vet ./server ./openai
